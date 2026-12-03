@@ -1,0 +1,187 @@
+name: mupa                       # mismo proyecto se levante desde aquí o desde la raíz
+
+x-endurecido: &endurecido
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+services:
+  portal:
+    <<: *endurecido
+    image: mupa-portal:local
+    build: ..                    # portal-permisos/Dockerfile: nginx + index.html
+    container_name: mupa-portal
+    ports:
+      - "${PUERTO_PORTAL:-5173}:8080"
+    networks: [app]
+    read_only: true
+    tmpfs: [/tmp]                # nginx guarda ahí su pid y sus temporales
+    cap_drop: [ALL]
+    mem_limit: 64m
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports: ["127.0.0.1:8025:8025"]
+    networks: [app]
+
+  bd:
+    <<: *endurecido
+    image: postgres:17-alpine
+    container_name: mupa-bd
+    environment:
+      POSTGRES_DB: mupa
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/bd_superusuario_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=peer
+    secrets:
+      - bd_superusuario_password
+      - bd_owner_password
+      - bd_app_password
+    volumes:
+      - datos-bd:/var/lib/postgresql/data
+      - ./bd/01-roles.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+    networks: [datos]
+    # Sin "ports": la base no es alcanzable desde fuera de Docker.
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "mupa"]
+      interval: 10s
+      retries: 5
+      start_period: 20s
+
+  migraciones:
+    image: mupa-api:local
+    build: ../backend
+    container_name: mupa-migraciones
+    command: ["python", "migrar.py"]
+    environment:
+      CUENTAS_DEMO: "${CUENTAS_DEMO:-1}"
+      DATABASE_URL_FILE: /run/secrets/bd_url_owner
+      CLAVE_CIFRADO_FILE: /run/secrets/clave_cifrado
+    secrets: [bd_url_owner, clave_cifrado]
+    networks: [datos]
+    depends_on:
+      bd: { condition: service_healthy }
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cap_drop: [ALL]
+    restart: "no"
+
+  api:
+    <<: *endurecido
+    image: mupa-api:local
+    build: ../backend
+    container_name: mupa-api
+    ports:
+      - "${PUERTO_API:-8000}:8000"
+    environment:
+      DATABASE_URL_FILE: /run/secrets/bd_url_app
+      CLAVE_CIFRADO_FILE: /run/secrets/clave_cifrado
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_TLS: ${SMTP_TLS:-0}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-municipio@example.org}
+      CLAMAV_HOST: clamav
+      MUNICIPIO: panama
+      CORS_ORIGENES: http://localhost:${PUERTO_PORTAL:-5173},http://localhost:${PUERTO_PANEL:-3000}
+    secrets: [bd_url_app, clave_cifrado]
+    volumes:
+      - expedientes:/datos/expedientes
+    networks: [datos, app]
+    depends_on:
+      migraciones: { condition: service_completed_successfully }
+      clamav: { condition: service_started }
+    read_only: true              # el único lugar escribible es el volumen de expedientes
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    mem_limit: 256m
+
+  clamav:
+    image: clamav/clamav:stable
+    container_name: mupa-clamav
+    # Sin "ports": sólo accesible por la API dentro de la red interna "app".
+    volumes:
+      - firmas:/var/lib/clamav        # persiste las firmas entre reinicios
+    environment:
+      CLAMAV_NO_MILTERD: "true"
+      FRESHCLAM_CHECKS: "4"           # actualiza firmas 4 veces al día
+    networks: [app]
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 60s
+      retries: 3
+      start_period: 180s
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: mupa-prometheus
+    ports:
+      - "${PUERTO_PROMETHEUS:-9090}:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alertas.yml:/etc/prometheus/alertas.yml:ro
+      - metricas:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=90d
+    networks: [app]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  grafana:
+    image: grafana/grafana:11.5.0
+    container_name: mupa-grafana
+    ports:
+      - "${PUERTO_GRAFANA:-3001}:3000"
+    depends_on:
+      - prometheus
+    volumes:
+      - tableros:/var/lib/grafana
+      - ./grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./grafana-dashboard.json:/etc/grafana/dashboards/mupa.json:ro
+      - ./grafana-provider.yml:/etc/grafana/provisioning/dashboards/mupa.yml:ro
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-mupa_admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Define GRAFANA_PASSWORD en .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    networks: [app]
+
+  bd-pruebas:
+    image: postgres:17-alpine
+    container_name: mupa-bd-pruebas
+    profiles: [pruebas]
+    environment:
+      POSTGRES_DB: mupa
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: pruebas-superusuario
+      # Claves fijas a propósito: base desechable, en memoria y sólo en 127.0.0.1.
+      BD_OWNER_PASSWORD: pruebas-dueno
+      BD_APP_PASSWORD: pruebas-app
+    volumes:
+      - ./bd/01-roles.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+    tmpfs: [/var/lib/postgresql/data]
+    ports:
+      - "127.0.0.1:55432:5432"
+
+networks:
+  datos:
+    internal: true               # sin salida a internet: sólo bd, migraciones y api
+  app:
+
+secrets:
+  bd_superusuario_password: { file: ./secretos/bd_superusuario_password.txt }
+  bd_owner_password:        { file: ./secretos/bd_owner_password.txt }
+  bd_app_password:          { file: ./secretos/bd_app_password.txt }
+  bd_url_owner:             { file: ./secretos/bd_url_owner.txt }
+  bd_url_app:               { file: ./secretos/bd_url_app.txt }
+  clave_cifrado:            { file: ./secretos/clave_cifrado.txt }
+
+volumes:
+  datos-bd:
+  expedientes:
+  firmas:
+  metricas:
+  tableros:
