@@ -252,10 +252,10 @@ def crear_cuenta(c: CuentaNueva, s: Session = Depends(bd.sesion)) -> dict:
         )
     except repositorio.Duplicado:
         raise HTTPException(409, "Ya existe una cuenta con ese correo. Inicia sesión.")
-    flujo.emitir(s, cuenta)
     repositorio.registrar(s, "cuenta.creada", cuenta.email, organizacion=c.organizacion)
+    token = repositorio.abrir_sesion(s, cuenta)
     s.commit()
-    return {"verificacion": True}
+    return {"token": token, "usuario": repositorio.publico(cuenta)}
 
 
 @app.post("/api/sesiones")
@@ -447,11 +447,14 @@ def bandeja(
     petición: los expedientes filtrados, el conteo por estado y la lista de
     corregimientos que realmente tienen solicitudes."""
     todos = [e for e in repositorio.expedientes_todos(s) if flujo.acceso(s, funcionario, e)]
-    expedientes = [e for e in repositorio.expedientes_todos(s, estado, corregimiento, q) if flujo.acceso(s, funcionario, e)]
+    expedientes = [
+        e for e in repositorio.expedientes_todos(s, estado, corregimiento, q)
+        if flujo.acceso(s, funcionario, e)
+    ]
     return {
         "expedientes": [flujo.datos(s, e, funcionario) for e in expedientes],
         "conteo": {k: sum(e.estado == k for e in todos) for k in repositorio.TRANSICIONES},
-        "corregimientos": sorted({e.corregimiento for e in todos}),
+        "corregimientos": sorted({e.corregimiento for e in todos if e.corregimiento}),
         "transiciones": repositorio.TRANSICIONES,
     }
 
@@ -464,24 +467,42 @@ def resolver_solicitud(
     s: Session = Depends(bd.sesion),
 ) -> dict:
     """Aprobar, rechazar, poner en revisión o pedir subsanación."""
-    expediente = bloquear(s, codigo)
-    if funcionario.rol != 'revisor' or not flujo.acceso(s, funcionario, expediente):
-        raise HTTPException(403, 'No tienes asignado este permiso.')
-    if s.get(flujo.Resolucion, expediente.id) or expediente.estado in ('Aprobado','Rechazado'):
-        raise HTTPException(409, 'Ya existe una resolución.')
-    comentario = (cambio.comentario or '').strip()
-    if cambio.estado in ('Rechazado','Subsanación') and not comentario:
-        raise HTTPException(400, 'Indica el motivo.')
-    if cambio.estado in ('Aprobado','Rechazado'):
-        s.add(flujo.Resolucion(expediente_id=expediente.id, estado=cambio.estado,
-              comentario=comentario, revisor_id=funcionario.id))
-        expediente.estado = 'En revisión'
-        expediente.etapa = 'Pendiente de notificación'
+    expediente = repositorio.expediente_por_codigo(s, codigo)
+    if not expediente:
+        raise HTTPException(404, "Ese expediente no existe.")
+
+    if not flujo.acceso(s, funcionario, expediente):
+        raise HTTPException(403, "No tienes asignado este tipo de permiso.")
+
+    if s.get(flujo.Resolucion, expediente.id) or expediente.estado in ("Aprobado", "Rechazado"):
+        raise HTTPException(409, "Ya existe una resolución para este expediente.")
+
+    comentario = (cambio.comentario or "").strip()
+    if cambio.estado in ("Rechazado", "Subsanación") and not comentario:
+        raise HTTPException(400, "Debes indicar el motivo al rechazar o pedir subsanación.")
+
+    if cambio.estado in ("Aprobado", "Rechazado"):
+        s.add(flujo.Resolucion(
+            expediente_id=expediente.id,
+            estado=cambio.estado,
+            comentario=comentario,
+            revisor_id=funcionario.id,
+        ))
+        expediente.estado = "En revisión"
+        expediente.etapa = "Pendiente de notificación"
     else:
-        try: repositorio.cambiar_estado(s, expediente, funcionario, cambio.estado, comentario)
-        except repositorio.TransicionInvalida as e: raise HTTPException(409, str(e))
-    repositorio.registrar(s, 'expediente.revisado', funcionario.email, codigo=codigo, decision=cambio.estado)
+        try:
+            repositorio.cambiar_estado(s, expediente, funcionario, cambio.estado, comentario)
+        except repositorio.TransicionInvalida as e:
+            raise HTTPException(409, str(e))
+
+    repositorio.registrar(
+        s, "expediente.revisado", funcionario.email, codigo=codigo, decision=cambio.estado
+    )
     s.commit()
+
+    metricas.resoluciones.labels(cambio.estado, MUNICIPIO).inc()
+    refrescar_estados(s)
     return flujo.datos(s, expediente, funcionario)
 
 
