@@ -501,9 +501,6 @@ $("#pane-login").addEventListener("submit", async e => {
     showErr($("#li-err"), null);
     await entrarConAPI(r.token, r.usuario);
   } catch (err) {
-    if (err.status === 403) {
-      try { await verificarCorreo(email, pass); return; } catch (e) { return showErr($("#li-err"), e.message); }
-    }
     const pista = err.status === 401 && email === "demo@mupa.gob.pa"
       ? " La cuenta de prueba no existe todavía en la base de datos: créala en la pestaña «Crear cuenta»."
       : "";
@@ -572,8 +569,7 @@ $("#pane-signup").addEventListener("submit", async e => {
       organizacion: campos.org, email: campos.email,
       cedula: campos.cedula || null, password: p1, acepta_tratamiento: true
     }});
-    await verificarCorreo(campos.email, p1);
-    toast("Correo verificado.");
+    await entrarConAPI(r.token, r.usuario);
   } catch (e2) {
     showErr(err, e2.message, e2.status === 409 ? "su-email" : null);
   } finally {
@@ -1815,18 +1811,6 @@ async function arranque(){
       entrar(state.user);
     } catch { olvidarSesion(); }
   }
-}
-async function verificarCorreo(email, password){
-  let codigo = prompt("Introduce el código que llegó a tu correo. Escribe REENVIAR para solicitar otro.");
-  if (codigo === null) throw new Error("Verificación pendiente. Puedes continuar desde iniciar sesión.");
-  if (codigo.trim().toUpperCase() === "REENVIAR") {
-    await api("/api/cuentas/reenviar", {metodo:"POST", cuerpo:{email,password}});
-    codigo = prompt("Introduce el nuevo código");
-    if (!codigo) throw new Error("Verificación pendiente");
-  }
-  await api("/api/cuentas/verificar", {metodo:"POST", cuerpo:{email,password,codigo}});
-  const r = await api("/api/sesiones", {metodo:"POST", cuerpo:{email,password}});
-  await entrarConAPI(r.token,r.usuario);
 }
 function agregarDocumento(x){
   const b = document.createElement("button"); b.className = "btn ghost"; b.textContent = "Ver PDF original";
